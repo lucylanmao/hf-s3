@@ -34,18 +34,24 @@ function getConfig() {
 // 解析域名与路径，识别公开域名 vs S3 Endpoint
 function parseIncomingTarget(url, cfg) {
   const host = url.hostname.toLowerCase();
-  const isPublicDomain =
-    cfg.publicDomain && (host === cfg.publicDomain || host.endsWith(`.${cfg.publicDomain}`));
+
+  // 1. 优先判定是否为 S3 Endpoint（避免 Endpoint 是公开主域名的子域名时被误判）
   const isEndpointDomain =
     cfg.endpointDomain && (host === cfg.endpointDomain || host.endsWith(`.${cfg.endpointDomain}`));
+
+  // 2. 只有在不是 Endpoint 的前提下，才判定是否为公开域名
+  const isPublicDomain =
+    !isEndpointDomain &&
+    cfg.publicDomain &&
+    (host === cfg.publicDomain || host.endsWith(`.${cfg.publicDomain}`));
 
   let bucket = '';
   let objectPath = url.pathname;
 
-  const baseDomain = isPublicDomain
-    ? cfg.publicDomain
-    : isEndpointDomain
-      ? cfg.endpointDomain
+  const baseDomain = isEndpointDomain
+    ? cfg.endpointDomain
+    : isPublicDomain
+      ? cfg.publicDomain
       : '';
 
   if (baseDomain && host !== baseDomain && host.endsWith(`.${baseDomain}`)) {
@@ -56,7 +62,6 @@ function parseIncomingTarget(url, cfg) {
     objectPath = '/' + parts.slice(1).join('/');
   }
 
-  // 标准化对象 Key（去掉开头的斜杠，例如 "images/cat.png"）
   const objectKey = objectPath.replace(/^\/+/, '');
   return { isPublicDomain, isEndpointDomain, bucket, objectPath, objectKey };
 }
