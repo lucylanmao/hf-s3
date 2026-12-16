@@ -1,0 +1,8 @@
+{
+  "name": "hf-s3-lb-gateway",
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "aws4fetch": "^1.0.20"
+  }
+}
