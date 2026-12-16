@@ -3,7 +3,6 @@
   "version": "1.0.0",
   "type": "module",
   "dependencies": {
-    "aws4fetch": "^1.0.20",
-    "@upstash/redis": "^1.34.3"
+    "aws4fetch": "^1.0.20"
   }
 }
