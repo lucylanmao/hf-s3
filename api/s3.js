@@ -1,59 +1,69 @@
 import { AwsClient } from 'aws4fetch';
+import { Redis } from '@upstash/redis';
 
 export const config = {
   runtime: 'edge',
 };
 
-// 从环境变量加载配置
+// 初始化 Upstash Redis (自动读取 UPSTASH_REDIS_REST_URL 和 UPSTASH_REDIS_REST_TOKEN)
+const redis = Redis.fromEnv();
+
 function getConfig() {
-  // 格式示例: [{"namespace":"user1","bucket":"hf-b1","ak":"HFAK_1","sk":"sk1"},{"namespace":"user2","bucket":"hf-b2","ak":"HFAK_2","sk":"sk2"}]
+  // 格式示例:
+  // [
+  //   {"id":"b1","namespace":"user1","bucket":"hf-bucket-1","ak":"HFAK_1","sk":"sk1","readonly":false},
+  //   {"id":"b2","namespace":"user2","bucket":"hf-bucket-2","ak":"HFAK_2","sk":"sk2","readonly":false}
+  // ]
   const backends = JSON.parse(process.env.HF_BACKENDS || '[]');
+  const backendMap = new Map(backends.map((b) => [b.id, b]));
+  const writableBackends = backends.filter((b) => !b.readonly);
+
   return {
-    virtualBucket: process.env.VIRTUAL_BUCKET_NAME || 'my-bucket', // 对外暴露的自定义桶名
-    proxyAk: process.env.PROXY_ACCESS_KEY || 'admin',              // 自定义代理 AK
-    proxySk: process.env.PROXY_SECRET_KEY || '12345678',           // 自定义代理 SK
-    endpointDomain: (process.env.S3_ENDPOINT_DOMAIN || '').toLowerCase(), // 自定义 S3 Endpoint 域名
-    publicDomain: (process.env.PUBLIC_DOMAIN || '').toLowerCase(),        // 自定义公开访问域名
+    virtualBucket: process.env.VIRTUAL_BUCKET_NAME || 'my-bucket',
+    proxyAk: process.env.PROXY_ACCESS_KEY || 'admin',
+    proxySk: process.env.PROXY_SECRET_KEY || '12345678',
+    endpointDomain: (process.env.S3_ENDPOINT_DOMAIN || '').toLowerCase(),
+    publicDomain: (process.env.PUBLIC_DOMAIN || '').toLowerCase(),
+    cacheMaxAge: parseInt(process.env.PUBLIC_CACHE_MAX_AGE || '2592000', 10), // 默认缓存 30 天
     backends,
+    backendMap,
+    writableBackends,
   };
 }
 
-// 确定性哈希：将文件路径固定映射到某个后端 HF 桶索引
-async function pickBackendIndex(objectKey, total) {
-  if (total <= 1) return 0;
-  const data = new TextEncoder().encode(objectKey);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-  const view = new DataView(hashBuffer);
-  return view.getUint32(0) % total;
-}
-
-// 解析请求是来自公开域名还是 S3 Endpoint，并提取虚拟桶名与对象 Key
+// 解析域名与路径，识别公开域名 vs S3 Endpoint
 function parseIncomingTarget(url, cfg) {
   const host = url.hostname.toLowerCase();
-  const isPublicDomain = cfg.publicDomain && (host === cfg.publicDomain || host.endsWith(`.${cfg.publicDomain}`));
-  const isEndpointDomain = cfg.endpointDomain && (host === cfg.endpointDomain || host.endsWith(`.${cfg.endpointDomain}`));
+  const isPublicDomain =
+    cfg.publicDomain && (host === cfg.publicDomain || host.endsWith(`.${cfg.publicDomain}`));
+  const isEndpointDomain =
+    cfg.endpointDomain && (host === cfg.endpointDomain || host.endsWith(`.${cfg.endpointDomain}`));
 
-  // 判断是否为虚拟主机模式（例如 my-bucket.s3.example.com 或 my-bucket.cdn.example.com）
   let bucket = '';
   let objectPath = url.pathname;
 
-  const baseDomain = isPublicDomain ? cfg.publicDomain : (isEndpointDomain ? cfg.endpointDomain : '');
+  const baseDomain = isPublicDomain
+    ? cfg.publicDomain
+    : isEndpointDomain
+      ? cfg.endpointDomain
+      : '';
+
   if (baseDomain && host !== baseDomain && host.endsWith(`.${baseDomain}`)) {
     bucket = host.slice(0, -(baseDomain.length + 1));
   } else {
-    // Path-Style 模式（例如 s3.example.com/my-bucket/file.txt 或 cdn.example.com/my-bucket/file.txt）
     const parts = url.pathname.split('/').filter(Boolean);
     bucket = parts[0] || '';
     objectPath = '/' + parts.slice(1).join('/');
   }
 
-  return { isPublicDomain, isEndpointDomain, bucket, objectPath };
+  // 标准化对象 Key（去掉开头的斜杠，例如 "images/cat.png"）
+  const objectKey = objectPath.replace(/^\/+/, '');
+  return { isPublicDomain, isEndpointDomain, bucket, objectPath, objectKey };
 }
 
 // 验证客户端发往代理的 AWS SigV4 签名（接受任意 Region）
 async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   const authHeader = request.headers.get('Authorization') || '';
-  // 解析 Credential=AK/Date/Region/Service/aws4_request
   const match = authHeader.match(
     /AWS4-HMAC-SHA256\s+Credential=([^/]+)\/(\d{8})\/([^/]+)\/([^/]+)\/aws4_request,\s*SignedHeaders=([^,]+),\s*Signature=([a-f0-9]{64})/
   );
@@ -65,13 +75,11 @@ async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   const amzDate = request.headers.get('x-amz-date');
   if (!amzDate) return false;
 
-  // 构造 Canonical Request 复算签名
   const signedHeaders = signedHeadersStr.split(';');
   const canonicalHeaders = signedHeaders
     .map((h) => `${h.toLowerCase()}:${(request.headers.get(h) || '').trim().replace(/\s+/g, ' ')}\n`)
     .join('');
 
-  // 查询参数按字典序规范化编码
   const queryParams = Array.from(url.searchParams.entries())
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
@@ -90,7 +98,9 @@ async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   const encoder = new TextEncoder();
   const sha256Hex = async (msg) => {
     const buf = await crypto.subtle.digest('SHA-256', typeof msg === 'string' ? encoder.encode(msg) : msg);
-    return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
   };
   const hmacRaw = async (key, msg) => {
     const cryptoKey = await crypto.subtle.importKey(
@@ -106,7 +116,6 @@ async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   const scope = `${dateStamp}/${clientRegion}/${service}/aws4_request`;
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, await sha256Hex(canonicalRequest)].join('\n');
 
-  // 派生密钥（直接使用客户端传来的 clientRegion，实现全 Region 兼容）
   const kDate = await hmacRaw(`AWS4${proxySk}`, dateStamp);
   const kRegion = await hmacRaw(kDate, clientRegion);
   const kService = await hmacRaw(kRegion, service);
@@ -120,8 +129,8 @@ async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   return expectedSig === clientSignature;
 }
 
-// 向单个 HF 后端桶发起重签名后的请求
-async function forwardToHfBackend(request, url, backend, objectPath) {
+// 向指定的 HF 后端桶转发重签请求
+async function forwardToHfBackend(request, url, backend, objectKey) {
   const aws = new AwsClient({
     accessKeyId: backend.ak,
     secretAccessKey: backend.sk,
@@ -129,11 +138,9 @@ async function forwardToHfBackend(request, url, backend, objectPath) {
     region: 'us-east-1',
   });
 
-  // 拼装 HF Path-Style 地址: https://<namespace>.s3.hf.co/<real_bucket><objectPath>
-  const cleanObjectPath = objectPath === '/' ? '' : objectPath;
-  const targetUrl = `https://${backend.namespace}.s3.hf.co/${backend.bucket}${cleanObjectPath}${url.search}`;
+  const cleanPath = objectKey ? `/${objectKey}` : '';
+  const targetUrl = `https://${backend.namespace}.s3.hf.co/${backend.bucket}${cleanPath}${url.search}`;
 
-  // 过滤掉客户端的 Host 和鉴权头，保留 Content-Type / Range 等业务头
   const forwardHeaders = new Headers();
   for (const [k, v] of request.headers.entries()) {
     const lk = k.toLowerCase();
@@ -142,7 +149,8 @@ async function forwardToHfBackend(request, url, backend, objectPath) {
       lk !== 'authorization' &&
       !lk.startsWith('x-amz-') &&
       !lk.startsWith('x-vercel-') &&
-      !lk.startsWith('x-forwarded-')
+      !lk.startsWith('x-forwarded-') &&
+      !lk.startsWith('cf-')
     ) {
       forwardHeaders.set(k, v);
     }
@@ -159,6 +167,73 @@ async function forwardToHfBackend(request, url, backend, objectPath) {
   return fetch(signedReq);
 }
 
+// 基于 Redis 元数据索引直接生成 ListObjectsV2 XML（免回源扫桶）
+async function handleListObjectsV2(url, virtualBucket) {
+  const prefix = url.searchParams.get('prefix') || '';
+  const delimiter = url.searchParams.get('delimiter') || '';
+  const maxKeys = Math.min(parseInt(url.searchParams.get('max-keys') || '1000', 10), 1000);
+
+  // 从 Redis 哈希表读取所有文件元数据
+  const allFiles = (await redis.hgetall(`bucket:${virtualBucket}:files`)) || {};
+  const keys = Object.keys(allFiles)
+    .filter((k) => k.startsWith(prefix))
+    .sort();
+
+  const contents = [];
+  const commonPrefixes = new Set();
+
+  for (const key of keys) {
+    if (contents.length + commonPrefixes.size >= maxKeys) break;
+    const rest = key.slice(prefix.length);
+    if (delimiter && rest.includes(delimiter)) {
+      const folder = prefix + rest.slice(0, rest.indexOf(delimiter) + delimiter.length);
+      commonPrefixes.add(folder);
+    } else {
+      const meta = typeof allFiles[key] === 'string' ? JSON.parse(allFiles[key]) : allFiles[key];
+      contents.push({
+        key,
+        size: meta.size || 0,
+        lastModified: meta.lastModified || new Date().toISOString(),
+        etag: meta.etag || '"00000000000000000000000000000000"',
+      });
+    }
+  }
+
+  const escapeXml = (str) =>
+    str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+  const contentsXml = contents
+    .map(
+      (item) => `
+  <Contents>
+    <Key>${escapeXml(item.key)}</Key>
+    <LastModified>${item.lastModified}</LastModified>
+    <ETag>${escapeXml(item.etag)}</ETag>
+    <Size>${item.size}</Size>
+    <StorageClass>STANDARD</StorageClass>
+  </Contents>`
+    )
+    .join('');
+
+  const prefixesXml = Array.from(commonPrefixes)
+    .map((p) => `<CommonPrefixes><Prefix>${escapeXml(p)}</Prefix></CommonPrefixes>`)
+    .join('');
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>${escapeXml(virtualBucket)}</Name>
+  <Prefix>${escapeXml(prefix)}</Prefix>
+  <KeyCount>${contents.length + commonPrefixes.size}</KeyCount>
+  <MaxKeys>${maxKeys}</MaxKeys>
+  <IsTruncated>false</IsTruncated>${contentsXml}${prefixesXml}
+</ListBucketResult>`;
+
+  return new Response(xml, {
+    status: 200,
+    headers: { 'Content-Type': 'application/xml' },
+  });
+}
+
 export default async function handler(request) {
   const cfg = getConfig();
   if (!cfg.backends.length) {
@@ -167,14 +242,20 @@ export default async function handler(request) {
 
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
-  const { isPublicDomain, bucket, objectPath } = parseIncomingTarget(url, cfg);
 
-  // 1. 公开域名强制只读拦截
+  if (method === 'OPTIONS') {
+    return withResponseHeaders(new Response(null, { status: 204 }), false, 0);
+  }
+
+  const { isPublicDomain, bucket, objectKey } = parseIncomingTarget(url, cfg);
+  const redisHashKey = `bucket:${cfg.virtualBucket}:files`;
+
+  // 1. 公开域名严禁任何写操作
   if (isPublicDomain && method !== 'GET' && method !== 'HEAD') {
     return new Response('Method Not Allowed on Public Domain', { status: 405 });
   }
 
-  // 2. 处理 S3 客户端根目录 ListBuckets 请求 (GET /)
+  // 2. 处理 S3 客户端根目录 ListBuckets (GET /)
   if (!bucket && method === 'GET') {
     const isAuthed = await verifyClientSigV4(request, url, cfg.proxyAk, cfg.proxySk);
     if (!isAuthed) return new Response('AccessDenied', { status: 403 });
@@ -186,13 +267,14 @@ export default async function handler(request) {
     return new Response(xml, { status: 200, headers: { 'Content-Type': 'application/xml' } });
   }
 
-  // 3. 校验虚拟桶名是否匹配
+  // 3. 校验虚拟桶名
   if (bucket !== cfg.virtualBucket) {
     return new Response('NoSuchBucket', { status: 404 });
   }
 
-  // 4. 写操作（PUT / POST / DELETE）必须校验自定义代理 AK/SK
   const isRead = method === 'GET' || method === 'HEAD';
+
+  // 4. 写操作鉴权（PUT / POST / DELETE）
   if (!isRead) {
     const isAuthed = await verifyClientSigV4(request, url, cfg.proxyAk, cfg.proxySk);
     if (!isAuthed) {
@@ -200,28 +282,125 @@ export default async function handler(request) {
     }
   }
 
-  // 5. 负载均衡路由：根据 objectPath 哈希选中主后端桶
-  const primaryIdx = await pickBackendIndex(objectPath, cfg.backends.length);
-  const primaryRes = await forwardToHfBackend(request, url, cfg.backends[primaryIdx], objectPath);
+  // 5. 列目录请求 (GET /<bucket>?list-type=2 或无 objectKey 的 GET)
+  if (method === 'GET' && (!objectKey || url.searchParams.has('list-type'))) {
+    // 公开域名禁止列目录（防止遍历全站文件），仅允许 S3 Endpoint 鉴权后列目录
+    if (isPublicDomain) {
+      return new Response('AccessDenied: Listing disabled on public domain', { status: 403 });
+    }
+    const isAuthed = await verifyClientSigV4(request, url, cfg.proxyAk, cfg.proxySk);
+    if (!isAuthed) return new Response('AccessDenied', { status: 403 });
 
-  // 6. 如果是单文件读取且主桶返回 404，自动回源尝试其他后端桶（防止扩容加桶后旧文件找不到）
-  if (isRead && objectPath !== '/' && primaryRes.status === 404 && cfg.backends.length > 1) {
-    for (let i = 0; i < cfg.backends.length; i++) {
-      if (i === primaryIdx) continue;
-      const fallbackRes = await forwardToHfBackend(request, url, cfg.backends[i], objectPath);
-      if (fallbackRes.ok) {
-        return withCorsHeaders(fallbackRes);
+    return handleListObjectsV2(url, cfg.virtualBucket);
+  }
+
+  // =========================================================================
+  // 6. 读取文件 (GET / HEAD) -> 查 Redis 定位真实后端桶 -> 回源并附带 CF 缓存头
+  // =========================================================================
+  if (isRead) {
+    const rawMeta = await redis.hget(redisHashKey, objectKey);
+    if (!rawMeta) {
+      return new Response('NoSuchKey', { status: 404 });
+    }
+    const meta = typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta;
+    const backend = cfg.backendMap.get(meta.backendId);
+    if (!backend) {
+      return new Response('BackendBucketOffline', { status: 502 });
+    }
+
+    const res = await forwardToHfBackend(request, url, backend, objectKey);
+    // 仅对公开域名的 200/206 成功响应注入强缓存头，供 Cloudflare 边缘节点缓存
+    return withResponseHeaders(res, isPublicDomain && (res.status === 200 || res.status === 206), cfg.cacheMaxAge);
+  }
+
+  // =========================================================================
+  // 7. 删除文件 (DELETE) -> 查 Redis 定位桶 -> 删除 HF 文件 -> 清理 Redis 索引
+  // =========================================================================
+  if (method === 'DELETE') {
+    const rawMeta = await redis.hget(redisHashKey, objectKey);
+    if (!rawMeta) {
+      return new Response(null, { status: 204 }); // S3 规范：删除不存在的文件也返回 204
+    }
+    const meta = typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta;
+    const backend = cfg.backendMap.get(meta.backendId);
+
+    if (backend) {
+      const delRes = await forwardToHfBackend(request, url, backend, objectKey);
+      if (!delRes.ok && delRes.status !== 404) {
+        return withResponseHeaders(delRes, false, 0);
       }
+    }
+    await redis.hdel(redisHashKey, objectKey);
+    return withResponseHeaders(new Response(null, { status: 204 }), false, 0);
+  }
+
+  // =========================================================================
+  // 8. 上传 / 分片操作 (PUT / POST)
+  // =========================================================================
+  // 如果该文件已存在（覆盖上传或分片上传后续步骤），必须路由到它原先所在的桶
+  let targetBackend = null;
+  const existingRaw = await redis.hget(redisHashKey, objectKey);
+  if (existingRaw) {
+    const existingMeta = typeof existingRaw === 'string' ? JSON.parse(existingRaw) : existingRaw;
+    targetBackend = cfg.backendMap.get(existingMeta.backendId);
+  }
+
+  // 如果是全新文件，从可写桶池中负载均衡挑选一个（利用 Redis INCR 实现严格轮询）
+  if (!targetBackend) {
+    if (!cfg.writableBackends.length) {
+      return new Response('NoWritableBackendsAvailable', { status: 507 });
+    }
+    const seq = await redis.incr(`bucket:${cfg.virtualBucket}:rr_seq`);
+    targetBackend = cfg.writableBackends[seq % cfg.writableBackends.length];
+
+    // 如果是分片上传初始化 (POST ?uploads)，提前锁定该文件的桶归属，保证后续分片落在同一个桶
+    if (method === 'POST' && url.searchParams.has('uploads')) {
+      await redis.hset(redisHashKey, {
+        [objectKey]: JSON.stringify({
+          backendId: targetBackend.id,
+          size: 0,
+          lastModified: new Date().toISOString(),
+          pendingMultipart: true,
+        }),
+      });
     }
   }
 
-  return withCorsHeaders(primaryRes);
+  const uploadRes = await forwardToHfBackend(request, url, targetBackend, objectKey);
+
+  // 上传成功后更新 Redis 元数据索引（忽略中间分片 UploadPart 的临时状态，等合并或单文件 PUT 成功再落库）
+  const isPartUpload = method === 'PUT' && url.searchParams.has('partNumber');
+  const isMultipartInit = method === 'POST' && url.searchParams.has('uploads');
+
+  if (uploadRes.ok && !isPartUpload && !isMultipartInit) {
+    const contentLength = parseInt(request.headers.get('content-length') || '0', 10);
+    const etag = uploadRes.headers.get('etag') || `"${Date.now()}"`;
+    await redis.hset(redisHashKey, {
+      [objectKey]: JSON.stringify({
+        backendId: targetBackend.id,
+        size: contentLength,
+        etag,
+        lastModified: new Date().toISOString(),
+      }),
+    });
+  }
+
+  return withResponseHeaders(uploadRes, false, 0);
 }
 
-function withCorsHeaders(response) {
+function withResponseHeaders(response, enablePublicCache, maxAge) {
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, PUT, POST, DELETE, OPTIONS');
+
+  if (enablePublicCache) {
+    // 告诉 Cloudflare 边缘节点缓存 30 天，浏览器缓存 1 天
+    headers.set('Cache-Control', `public, max-age=86400, s-maxage=${maxAge}`);
+    headers.set('CDN-Cache-Control', `public, max-age=${maxAge}`);
+  } else {
+    headers.set('Cache-Control', 'no-store');
+  }
+
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
