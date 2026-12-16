@@ -5,15 +5,9 @@ export const config = {
   runtime: 'edge',
 };
 
-// 初始化 Upstash Redis (自动读取 UPSTASH_REDIS_REST_URL 和 UPSTASH_REDIS_REST_TOKEN)
 const redis = Redis.fromEnv();
 
 function getConfig() {
-  // 格式示例:
-  // [
-  //   {"id":"b1","namespace":"user1","bucket":"hf-bucket-1","ak":"HFAK_1","sk":"sk1","readonly":false},
-  //   {"id":"b2","namespace":"user2","bucket":"hf-bucket-2","ak":"HFAK_2","sk":"sk2","readonly":false}
-  // ]
   const backends = JSON.parse(process.env.HF_BACKENDS || '[]');
   const backendMap = new Map(backends.map((b) => [b.id, b]));
   const writableBackends = backends.filter((b) => !b.readonly);
@@ -24,22 +18,20 @@ function getConfig() {
     proxySk: process.env.PROXY_SECRET_KEY || '12345678',
     endpointDomain: (process.env.S3_ENDPOINT_DOMAIN || '').toLowerCase(),
     publicDomain: (process.env.PUBLIC_DOMAIN || '').toLowerCase(),
-    cacheMaxAge: parseInt(process.env.PUBLIC_CACHE_MAX_AGE || '2592000', 10), // 默认缓存 30 天
+    cacheMaxAge: parseInt(process.env.PUBLIC_CACHE_MAX_AGE || '2592000', 10),
     backends,
     backendMap,
     writableBackends,
   };
 }
 
-// 解析域名与路径，识别公开域名 vs S3 Endpoint
+// 解析域名与路径：公开域名直接映射到虚拟桶，Endpoint 支持双模式
 function parseIncomingTarget(url, cfg) {
   const host = url.hostname.toLowerCase();
 
-  // 1. 优先判定是否为 S3 Endpoint（避免 Endpoint 是公开主域名的子域名时被误判）
   const isEndpointDomain =
     cfg.endpointDomain && (host === cfg.endpointDomain || host.endsWith(`.${cfg.endpointDomain}`));
 
-  // 2. 只有在不是 Endpoint 的前提下，才判定是否为公开域名
   const isPublicDomain =
     !isEndpointDomain &&
     cfg.publicDomain &&
@@ -48,18 +40,21 @@ function parseIncomingTarget(url, cfg) {
   let bucket = '';
   let objectPath = url.pathname;
 
-  const baseDomain = isEndpointDomain
-    ? cfg.endpointDomain
-    : isPublicDomain
-      ? cfg.publicDomain
-      : '';
-
-  if (baseDomain && host !== baseDomain && host.endsWith(`.${baseDomain}`)) {
-    bucket = host.slice(0, -(baseDomain.length + 1));
-  } else {
-    const parts = url.pathname.split('/').filter(Boolean);
-    bucket = parts[0] || '';
-    objectPath = '/' + parts.slice(1).join('/');
+  if (isPublicDomain) {
+    // 公开域名直接绑定到虚拟桶：https://shota.indevs.in/<文件>
+    bucket = cfg.virtualBucket;
+    objectPath = url.pathname;
+  } else if (isEndpointDomain) {
+    if (host !== cfg.endpointDomain && host.endsWith(`.${cfg.endpointDomain}`)) {
+      // 虚拟主机模式：https://upload.s3.shota.indevs.in/<文件>
+      bucket = host.slice(0, -(cfg.endpointDomain.length + 1));
+      objectPath = url.pathname;
+    } else {
+      // 路径模式：https://s3.shota.indevs.in/upload/<文件>
+      const parts = url.pathname.split('/').filter(Boolean);
+      bucket = parts[0] || '';
+      objectPath = '/' + parts.slice(1).join('/');
+    }
   }
 
   const objectKey = objectPath.replace(/^\/+/, '');
@@ -134,7 +129,7 @@ async function verifyClientSigV4(request, url, proxyAk, proxySk) {
   return expectedSig === clientSignature;
 }
 
-// 向指定的 HF 后端桶转发重签请求
+// 向指定的 HF 后端桶转发重签请求（严格白名单过滤请求头，彻底杜绝 SignatureDoesNotMatch）
 async function forwardToHfBackend(request, url, backend, objectKey) {
   const aws = new AwsClient({
     accessKeyId: backend.ak,
@@ -146,19 +141,20 @@ async function forwardToHfBackend(request, url, backend, objectKey) {
   const cleanPath = objectKey ? `/${objectKey}` : '';
   const targetUrl = `https://${backend.namespace}.s3.hf.co/${backend.bucket}${cleanPath}${url.search}`;
 
+  // 白名单过滤：只保留 S3 协议必须的纯净业务头，防止浏览器/CF 自动注入的头干扰 SigV4 签名
+  const ALLOWED_HEADERS = [
+    'content-type',
+    'content-length',
+    'content-disposition',
+    'range',
+    'if-none-match',
+    'if-modified-since',
+  ];
+
   const forwardHeaders = new Headers();
-  for (const [k, v] of request.headers.entries()) {
-    const lk = k.toLowerCase();
-    if (
-      lk !== 'host' &&
-      lk !== 'authorization' &&
-      !lk.startsWith('x-amz-') &&
-      !lk.startsWith('x-vercel-') &&
-      !lk.startsWith('x-forwarded-') &&
-      !lk.startsWith('cf-')
-    ) {
-      forwardHeaders.set(k, v);
-    }
+  for (const h of ALLOWED_HEADERS) {
+    const val = request.headers.get(h);
+    if (val) forwardHeaders.set(h, val);
   }
   forwardHeaders.set('x-amz-content-sha256', 'UNSIGNED-PAYLOAD');
 
@@ -172,13 +168,12 @@ async function forwardToHfBackend(request, url, backend, objectKey) {
   return fetch(signedReq);
 }
 
-// 基于 Redis 元数据索引直接生成 ListObjectsV2 XML（免回源扫桶）
+// 基于 Redis 元数据索引直接生成 ListObjectsV2 XML
 async function handleListObjectsV2(url, virtualBucket) {
   const prefix = url.searchParams.get('prefix') || '';
   const delimiter = url.searchParams.get('delimiter') || '';
   const maxKeys = Math.min(parseInt(url.searchParams.get('max-keys') || '1000', 10), 1000);
 
-  // 从 Redis 哈希表读取所有文件元数据
   const allFiles = (await redis.hgetall(`bucket:${virtualBucket}:files`)) || {};
   const keys = Object.keys(allFiles)
     .filter((k) => k.startsWith(prefix))
@@ -255,12 +250,10 @@ export default async function handler(request) {
   const { isPublicDomain, bucket, objectKey } = parseIncomingTarget(url, cfg);
   const redisHashKey = `bucket:${cfg.virtualBucket}:files`;
 
-  // 1. 公开域名严禁任何写操作
   if (isPublicDomain && method !== 'GET' && method !== 'HEAD') {
     return new Response('Method Not Allowed on Public Domain', { status: 405 });
   }
 
-  // 2. 处理 S3 客户端根目录 ListBuckets (GET /)
   if (!bucket && method === 'GET') {
     const isAuthed = await verifyClientSigV4(request, url, cfg.proxyAk, cfg.proxySk);
     if (!isAuthed) return new Response('AccessDenied', { status: 403 });
@@ -272,14 +265,12 @@ export default async function handler(request) {
     return new Response(xml, { status: 200, headers: { 'Content-Type': 'application/xml' } });
   }
 
-  // 3. 校验虚拟桶名
   if (bucket !== cfg.virtualBucket) {
     return new Response('NoSuchBucket', { status: 404 });
   }
 
   const isRead = method === 'GET' || method === 'HEAD';
 
-  // 4. 写操作鉴权（PUT / POST / DELETE）
   if (!isRead) {
     const isAuthed = await verifyClientSigV4(request, url, cfg.proxyAk, cfg.proxySk);
     if (!isAuthed) {
@@ -287,9 +278,7 @@ export default async function handler(request) {
     }
   }
 
-  // 5. 列目录请求 (GET /<bucket>?list-type=2 或无 objectKey 的 GET)
   if (method === 'GET' && (!objectKey || url.searchParams.has('list-type'))) {
-    // 公开域名禁止列目录（防止遍历全站文件），仅允许 S3 Endpoint 鉴权后列目录
     if (isPublicDomain) {
       return new Response('AccessDenied: Listing disabled on public domain', { status: 403 });
     }
@@ -299,9 +288,6 @@ export default async function handler(request) {
     return handleListObjectsV2(url, cfg.virtualBucket);
   }
 
-  // =========================================================================
-  // 6. 读取文件 (GET / HEAD) -> 查 Redis 定位真实后端桶 -> 回源并附带 CF 缓存头
-  // =========================================================================
   if (isRead) {
     const rawMeta = await redis.hget(redisHashKey, objectKey);
     if (!rawMeta) {
@@ -314,17 +300,13 @@ export default async function handler(request) {
     }
 
     const res = await forwardToHfBackend(request, url, backend, objectKey);
-    // 仅对公开域名的 200/206 成功响应注入强缓存头，供 Cloudflare 边缘节点缓存
     return withResponseHeaders(res, isPublicDomain && (res.status === 200 || res.status === 206), cfg.cacheMaxAge);
   }
 
-  // =========================================================================
-  // 7. 删除文件 (DELETE) -> 查 Redis 定位桶 -> 删除 HF 文件 -> 清理 Redis 索引
-  // =========================================================================
   if (method === 'DELETE') {
     const rawMeta = await redis.hget(redisHashKey, objectKey);
     if (!rawMeta) {
-      return new Response(null, { status: 204 }); // S3 规范：删除不存在的文件也返回 204
+      return new Response(null, { status: 204 });
     }
     const meta = typeof rawMeta === 'string' ? JSON.parse(rawMeta) : rawMeta;
     const backend = cfg.backendMap.get(meta.backendId);
@@ -339,10 +321,6 @@ export default async function handler(request) {
     return withResponseHeaders(new Response(null, { status: 204 }), false, 0);
   }
 
-  // =========================================================================
-  // 8. 上传 / 分片操作 (PUT / POST)
-  // =========================================================================
-  // 如果该文件已存在（覆盖上传或分片上传后续步骤），必须路由到它原先所在的桶
   let targetBackend = null;
   const existingRaw = await redis.hget(redisHashKey, objectKey);
   if (existingRaw) {
@@ -350,7 +328,6 @@ export default async function handler(request) {
     targetBackend = cfg.backendMap.get(existingMeta.backendId);
   }
 
-  // 如果是全新文件，从可写桶池中负载均衡挑选一个（利用 Redis INCR 实现严格轮询）
   if (!targetBackend) {
     if (!cfg.writableBackends.length) {
       return new Response('NoWritableBackendsAvailable', { status: 507 });
@@ -358,7 +335,6 @@ export default async function handler(request) {
     const seq = await redis.incr(`bucket:${cfg.virtualBucket}:rr_seq`);
     targetBackend = cfg.writableBackends[seq % cfg.writableBackends.length];
 
-    // 如果是分片上传初始化 (POST ?uploads)，提前锁定该文件的桶归属，保证后续分片落在同一个桶
     if (method === 'POST' && url.searchParams.has('uploads')) {
       await redis.hset(redisHashKey, {
         [objectKey]: JSON.stringify({
@@ -373,7 +349,6 @@ export default async function handler(request) {
 
   const uploadRes = await forwardToHfBackend(request, url, targetBackend, objectKey);
 
-  // 上传成功后更新 Redis 元数据索引（忽略中间分片 UploadPart 的临时状态，等合并或单文件 PUT 成功再落库）
   const isPartUpload = method === 'PUT' && url.searchParams.has('partNumber');
   const isMultipartInit = method === 'POST' && url.searchParams.has('uploads');
 
@@ -399,7 +374,6 @@ function withResponseHeaders(response, enablePublicCache, maxAge) {
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, PUT, POST, DELETE, OPTIONS');
 
   if (enablePublicCache) {
-    // 告诉 Cloudflare 边缘节点缓存 30 天，浏览器缓存 1 天
     headers.set('Cache-Control', `public, max-age=86400, s-maxage=${maxAge}`);
     headers.set('CDN-Cache-Control', `public, max-age=${maxAge}`);
   } else {
